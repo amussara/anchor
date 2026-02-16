@@ -96,9 +96,18 @@ use std::iter::Map;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::vec::IntoIter;
 use thiserror::Error;
+
+/// Pre-compiled regex for matching program invoke log lines.
+/// Avoids recompiling on every call to `Execution::new` and `parse_logs_response`.
+static PROGRAM_INVOKE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Program ([1-9A-HJ-NP-Za-km-z]+) invoke \[[\d]+\]$").unwrap());
+
+/// Pre-compiled regex for matching program success log lines.
+static PROGRAM_SUCCESS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Program ([1-9A-HJ-NP-Za-km-z]+) success$").unwrap());
 use tokio::{
     runtime::Handle,
     sync::{
@@ -429,16 +438,14 @@ pub fn handle_system_log(this_program_str: &str, log: &str) -> (Option<String>, 
         // so this ensures we only push CPIs to the stack at this stage
     } else if log.contains("invoke") && !log.ends_with("[1]") {
         (Some("cpi".to_string()), false) // Any string will do.
+    } else if PROGRAM_SUCCESS_RE.is_match(log) {
+        (None, true)
     } else {
-        let re = Regex::new(r"^Program ([1-9A-HJ-NP-Za-km-z]+) success$").unwrap();
-        if re.is_match(log) {
-            (None, true)
-        } else {
-            (None, false)
-        }
+        (None, false)
     }
 }
 
+#[derive(Debug)]
 pub struct Execution {
     stack: Vec<String>,
 }
@@ -448,8 +455,7 @@ impl Execution {
         let l = &logs[0];
         *logs = &logs[1..];
 
-        let re = Regex::new(r"^Program ([1-9A-HJ-NP-Za-km-z]+) invoke \[[\d]+\]$").unwrap();
-        let c = re
+        let c = PROGRAM_INVOKE_RE
             .captures(l)
             .ok_or_else(|| ClientError::LogParseError(l.to_string()))?;
         let program = c
@@ -465,6 +471,16 @@ impl Execution {
     pub fn program(&self) -> String {
         assert!(!self.stack.is_empty());
         self.stack[self.stack.len() - 1].clone()
+    }
+
+    /// Returns the current call depth (number of programs on the stack).
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// Returns `true` if the execution stack is empty.
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
     }
 
     pub fn push(&mut self, new_program: String) {
@@ -501,6 +517,34 @@ pub enum ClientError {
     IOError(#[from] std::io::Error),
     #[error("{0}")]
     SignerError(#[from] SignerError),
+}
+
+impl ClientError {
+    /// Returns `true` if this error indicates that the account was not found.
+    pub fn is_account_not_found(&self) -> bool {
+        matches!(self, ClientError::AccountNotFound)
+    }
+
+    /// Returns `true` if this error is a log parse error.
+    pub fn is_log_parse_error(&self) -> bool {
+        matches!(self, ClientError::LogParseError(_))
+    }
+
+    /// Returns `true` if this error originates from a Solana RPC client error.
+    pub fn is_rpc_error(&self) -> bool {
+        matches!(self, ClientError::SolanaClientError(_))
+    }
+
+    /// Returns the underlying anchor error code if this is an `AnchorError`.
+    pub fn anchor_error_code(&self) -> Option<u32> {
+        match self {
+            ClientError::AnchorError(e) => match e {
+                anchor_lang::error::Error::AnchorError(ae) => Some(ae.error_code_number),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 pub trait AsSigner {
@@ -694,7 +738,6 @@ fn parse_logs_response<T: anchor_lang::Event + anchor_lang::AnchorDeserialize>(
         if let Ok(mut execution) = Execution::new(&mut logs) {
             // Create a new peekable iterator so that we can peek at the next log whilst iterating
             let mut logs_iter = logs.iter().peekable();
-            let regex = Regex::new(r"^Program ([1-9A-HJ-NP-Za-km-z]+) invoke \[[\d]+\]$").unwrap();
 
             while let Some(l) = logs_iter.next() {
                 // Parse the log.
@@ -727,8 +770,12 @@ fn parse_logs_response<T: anchor_lang::Event + anchor_lang::AnchorDeserialize>(
                     // a panic during the next iteration.
                     if let Some(&next_log) = logs_iter.peek() {
                         if next_log.ends_with("invoke [1]") {
-                            let next_instruction =
-                                regex.captures(next_log).unwrap().get(1).unwrap().as_str();
+                            let next_instruction = PROGRAM_INVOKE_RE
+                                .captures(next_log)
+                                .unwrap()
+                                .get(1)
+                                .unwrap()
+                                .as_str();
                             // Within this if block, there will always be a regex match.
                             // Therefore it's safe to unwrap and the captured program ID
                             // at index 1 can also be safely unwrapped.
@@ -882,6 +929,107 @@ mod tests {
         .unwrap();
 
         Ok(())
+    }
+
+    #[test]
+    fn test_execution_depth_and_empty() {
+        let mut logs: &[String] =
+            &["Program 7Y8VDzehoewALqJfyxZYMgYCnMTCDhWuGfJKUvjYWATw invoke [1]".to_string()];
+        let mut exe = Execution::new(&mut logs).unwrap();
+        assert_eq!(exe.depth(), 1);
+        assert!(!exe.is_empty());
+
+        exe.push("CPI111111111111111111111111111111111111111111".to_string());
+        assert_eq!(exe.depth(), 2);
+        assert_eq!(exe.program(), "CPI111111111111111111111111111111111111111111");
+
+        exe.pop();
+        assert_eq!(exe.depth(), 1);
+        assert_eq!(
+            exe.program(),
+            "7Y8VDzehoewALqJfyxZYMgYCnMTCDhWuGfJKUvjYWATw"
+        );
+
+        exe.pop();
+        assert!(exe.is_empty());
+    }
+
+    #[test]
+    fn test_execution_new_invalid_log() {
+        let mut logs: &[String] = &["not a valid invoke log".to_string()];
+        let result = Execution::new(&mut logs);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ClientError::LogParseError(msg) => {
+                assert_eq!(msg, "not a valid invoke log");
+            }
+            _ => panic!("Expected LogParseError"),
+        }
+    }
+
+    #[test]
+    fn test_handle_system_log_invoke_cpi() {
+        let log = "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [2]";
+        let (program, did_pop) = handle_system_log("myprogram", log);
+        assert_eq!(program, Some("cpi".to_string()));
+        assert!(!did_pop);
+    }
+
+    #[test]
+    fn test_handle_system_log_invoke_depth_1_not_cpi() {
+        // Depth [1] invokes are NOT pushed as CPI
+        let log = "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [1]";
+        let (program, did_pop) = handle_system_log("myprogram", log);
+        assert_eq!(program, None);
+        assert!(!did_pop);
+    }
+
+    #[test]
+    fn test_handle_system_log_own_program() {
+        let log = "Program myprogram log: some message";
+        let (program, did_pop) = handle_system_log("myprogram", log);
+        assert_eq!(program, Some("myprogram".to_string()));
+        assert!(!did_pop);
+    }
+
+    #[test]
+    fn test_handle_program_log_non_base64() {
+        let result = handle_program_log::<MockEvent>("myprogram", "Program log: not-base64!!!");
+        assert!(result.is_ok());
+        let (event, program, did_pop) = result.unwrap();
+        assert!(event.is_none());
+        assert!(program.is_none());
+        assert!(!did_pop);
+    }
+
+    #[test]
+    fn test_client_error_helpers() {
+        let err = ClientError::AccountNotFound;
+        assert!(err.is_account_not_found());
+        assert!(!err.is_log_parse_error());
+        assert!(!err.is_rpc_error());
+        assert!(err.anchor_error_code().is_none());
+
+        let err = ClientError::LogParseError("bad log".into());
+        assert!(err.is_log_parse_error());
+        assert!(!err.is_account_not_found());
+    }
+
+    #[test]
+    fn test_parse_logs_response_empty_logs() {
+        let result = parse_logs_response::<MockEvent>(
+            RpcResponse {
+                context: RpcResponseContext::new(0),
+                value: RpcLogsResponse {
+                    signature: "".to_string(),
+                    err: None,
+                    logs: vec![],
+                },
+            },
+            "SomeProgram",
+        );
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
     }
 
     #[test]
